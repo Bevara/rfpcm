@@ -1,5 +1,5 @@
 # rfpcm
-This filter parses raw PCM file/data or WAVE files and outputs corresponding raw audio.
+This filter parses raw PCM file/data or WAVE files and outputs corresponding raw audio. G.711 in a WAVE file, A-law or mu-law, is passed on for libg711 to decode.
 
 ## Requirements
 

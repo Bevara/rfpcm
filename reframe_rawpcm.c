@@ -33,6 +33,10 @@ typedef struct
 {
 	//opts
 	u32 framelen, safmt, sr, ch;
+	/*RAW for linear PCM, ALAW/MULAW for the two G.711 companding laws: those
+	are not raw samples, so the pid announces the codec and a decoder handles
+	the expansion to 16 bits.*/
+	u32 codecid;
 
 	//only one input pid declared
 	GF_FilterPid *ipid;
@@ -48,6 +52,10 @@ typedef struct
 	Bool reverse_play, done;
 
 	u32 probe_wave, wav_hdr_size;
+	/*size of the data chunk, 0 if it is not known, and position in it: what
+	follows the samples in a WAVE file is not sound*/
+	u32 wav_data_size;
+	u64 wav_data_pos;
 	Bool init_skip;
 	u8 *probe_data;
 	u32 probe_data_size;
@@ -107,7 +115,7 @@ GF_Err pcmreframe_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_re
 	gf_filter_pid_copy_properties(ctx->opid, ctx->ipid);
 	gf_filter_pid_set_framing_mode(ctx->ipid, GF_FALSE);
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_AUDIO));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(ctx->codecid ? ctx->codecid : GF_CODECID_RAW));
 
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT(ctx->sr));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(ctx->ch));
@@ -127,8 +135,9 @@ GF_Err pcmreframe_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_re
 	if (p && p->value.longuint) {
 		u64 nb_frames = p->value.longuint;
 		if (ctx->probe_wave) nb_frames -= ctx->wav_hdr_size;
+		if (ctx->wav_data_size && (ctx->wav_data_size < nb_frames)) nb_frames = ctx->wav_data_size;
+		ctx->total_frames = ctx->wav_data_size ? nb_frames : p->value.longuint;
 		nb_frames /= ctx->Bps * ctx->ch;
-		ctx->total_frames = p->value.longuint;
 		ctx->total_frames /= ctx->frame_size;
 
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_DURATION, &PROP_FRAC64_INT(nb_frames, ctx->sr));
@@ -182,6 +191,7 @@ static Bool pcmreframe_process_event(GF_Filter *filter, const GF_FilterEvent *ev
 		//post a seek
 		GF_FEVT_INIT(fevt, GF_FEVT_SOURCE_SEEK, ctx->ipid);
 		fevt.seek.start_offset = ctx->filepos + ctx->wav_hdr_size;
+		ctx->wav_data_pos = ctx->filepos;
 		gf_filter_pid_send_event(ctx->ipid, &fevt);
 
 		//cancel event
@@ -276,11 +286,14 @@ GF_Err pcmreframe_process(GF_Filter *filter)
 			type = gf_bs_read_u32(bs);
 			u32 csize = gf_bs_read_u32_le(bs); //subchunk size
 			if (type==GF_4CC('d', 'a', 't', 'a')) {
+				//0 or all ones when the file was written as a stream
+				if (csize != 0xFFFFFFFF) ctx->wav_data_size = csize;
 				break;
 			}
 
 			if (type!=GF_4CC('f', 'm', 't', ' ')) {
-				gf_bs_skip_bytes(bs, csize);
+				//chunks start on an even offset
+				gf_bs_skip_bytes(bs, (u64) csize + (csize & 1));
 				continue;
 			}
 			//parse fmt
@@ -296,32 +309,14 @@ GF_Err pcmreframe_process(GF_Filter *filter)
 			else if (ctx->ch==2) ctx->layout = GF_AUDIO_CH_FRONT_LEFT|GF_AUDIO_CH_FRONT_RIGHT;
 			else ctx->layout = 0;
 
-			if (atype==3) {
-				if (bps==32) {
-					ctx->safmt = GF_AUDIO_FMT_FLT;
-				} else if (bps==64) {
-					ctx->safmt = GF_AUDIO_FMT_DBL;
-				} else {
-					wav_ok = GF_FALSE;
-				}
-			} else if ((atype==1) || (atype==0xFFFE))  {
-				if (bps==32) {
-					ctx->safmt = GF_AUDIO_FMT_S32;
-				} else if (bps==24) {
-					ctx->safmt = GF_AUDIO_FMT_S24;
-				} else if (bps==16) {
-					ctx->safmt = GF_AUDIO_FMT_S16;
-				} else if (bps==8) {
-					ctx->safmt = GF_AUDIO_FMT_U8;
-				} else {
-					wav_ok = GF_FALSE;
-				}
-			}
 			if (atype==0xFFFE) {
 				gf_bs_read_u16_le(bs); //cbSize
 				gf_bs_read_u16_le(bs); //Samples
 				u32 ch_mask = gf_bs_read_u32_le(bs); //channel mask
-				csize-=8;
+				/*the codec is in the first two bytes of the sub-format GUID: linear PCM
+				as well as float or G.711*/
+				atype = gf_bs_read_u16_le(bs);
+				csize-=10;
 				ctx->layout = 0;
 				if (ch_mask & 0x1) ctx->layout |= GF_AUDIO_CH_FRONT_LEFT;
 				if (ch_mask & 0x2) ctx->layout |= GF_AUDIO_CH_FRONT_RIGHT;
@@ -341,6 +336,40 @@ GF_Err pcmreframe_process(GF_Filter *filter)
 				if (ch_mask & 0x8000) ctx->layout |= GF_AUDIO_CH_SURROUND_TOP_LEFT;
 				if (ch_mask & 0x10000) ctx->layout |= GF_AUDIO_CH_REAR_CENTER_TOP;
 				if (ch_mask & 0x20000) ctx->layout |= GF_AUDIO_CH_SURROUND_TOP_RIGHT;
+			}
+
+			if (atype==3) {
+				if (bps==32) {
+					ctx->safmt = GF_AUDIO_FMT_FLT;
+				} else if (bps==64) {
+					ctx->safmt = GF_AUDIO_FMT_DBL;
+				} else {
+					wav_ok = GF_FALSE;
+				}
+			} else if (atype==6) {
+				/*G.711 A-law: one companded byte per sample. Framing is what
+				this filter is for, so the samples are passed on as they are and
+				g711dec expands them.*/
+				ctx->codecid = GF_CODECID_ALAW;
+				ctx->safmt = GF_AUDIO_FMT_U8;
+				if (bps!=8) wav_ok = GF_FALSE;
+			} else if (atype==7) {
+				/*G.711 mu-law, same shape as A-law*/
+				ctx->codecid = GF_CODECID_MULAW;
+				ctx->safmt = GF_AUDIO_FMT_U8;
+				if (bps!=8) wav_ok = GF_FALSE;
+			} else if (atype==1) {
+				if (bps==32) {
+					ctx->safmt = GF_AUDIO_FMT_S32;
+				} else if (bps==24) {
+					ctx->safmt = GF_AUDIO_FMT_S24;
+				} else if (bps==16) {
+					ctx->safmt = GF_AUDIO_FMT_S16;
+				} else if (bps==8) {
+					ctx->safmt = GF_AUDIO_FMT_U8;
+				} else {
+					wav_ok = GF_FALSE;
+				}
 			}
 			gf_bs_skip_bytes(bs, csize);
 		}
@@ -406,6 +435,12 @@ GF_Err pcmreframe_process(GF_Filter *filter)
 
 	byte_offset+= ctx->wav_hdr_size;
 
+	if (ctx->wav_data_size) {
+		u64 left = (ctx->wav_data_pos < ctx->wav_data_size) ? ctx->wav_data_size - ctx->wav_data_pos : 0;
+		if (pck_size > left) pck_size = (u32) left;
+		ctx->wav_data_pos += pck_size;
+	}
+
 	while (pck_size) {
 		if (!ctx->out_pck) {
 			ctx->out_pck = gf_filter_pck_new_alloc(ctx->opid, ctx->frame_size, &ctx->out_data);
@@ -451,6 +486,7 @@ GF_Err pcmreframe_process(GF_Filter *filter)
 				//post a seek, this will trash remaining packets in buffers
 				GF_FEVT_INIT(fevt, GF_FEVT_SOURCE_SEEK, ctx->ipid);
 				fevt.seek.start_offset = ctx->filepos + ctx->wav_hdr_size;
+				ctx->wav_data_pos = ctx->filepos;
 				gf_filter_pid_send_event(ctx->ipid, &fevt);
 				return GF_OK;
 			}
@@ -502,6 +538,13 @@ static GF_FilterCapability PCMReframeCaps[] =
 	CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "audio/x-pcm"),
 	CAP_UINT(GF_CAPS_OUTPUT_STATIC, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
 	CAP_UINT(GF_CAPS_OUTPUT_STATIC, GF_PROP_PID_CODECID, GF_CODECID_RAW),
+	/*A WAVE file may carry G.711 rather than linear PCM (format tags 6 and 7).
+	The samples are still one byte each, so the framing this filter does is
+	unchanged, but they are companded: the pid announces the codec and g711dec
+	expands them to 16 bits. Without these two the graph refuses to connect,
+	since the output caps are what resolution matches against.*/
+	CAP_UINT(GF_CAPS_OUTPUT_STATIC, GF_PROP_PID_CODECID, GF_CODECID_ALAW),
+	CAP_UINT(GF_CAPS_OUTPUT_STATIC, GF_PROP_PID_CODECID, GF_CODECID_MULAW),
 	CAP_BOOL(GF_CAPS_OUTPUT_STATIC_EXCLUDED, GF_PROP_PID_UNFRAMED, GF_TRUE),
 	{0},
 	CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
